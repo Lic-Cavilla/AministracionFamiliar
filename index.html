@@ -68,6 +68,10 @@ input,select{width:100%;padding:11px;border-radius:10px;border:1px solid var(--b
 .btn.p{background:var(--pri);color:#fff;border-color:var(--pri)}
 .btn.d{color:var(--gas)}
 .sm{padding:6px 10px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--tx);font:inherit;font-size:13px;cursor:pointer}
+.tbl{display:grid;grid-template-columns:1.5fr 1fr 1fr 1fr;gap:6px;padding:9px 0;border-bottom:1px solid var(--bd);font-size:12.5px;align-items:center}
+.tbl>:not(:first-child){text-align:right}
+.tbl.th{color:var(--mut);font-size:11px;text-transform:uppercase}
+.tbl.tt{border-bottom:0;font-weight:600}
 .empty{text-align:center;color:var(--mut);padding:24px 8px}
 </style>
 </head>
@@ -99,6 +103,27 @@ function parseMonto(s) {
   return isFinite(n) ? n : NaN;
 }
 
+/* Normalización de datos que vienen de la planilla */
+const toNum = (v) => {
+  if (typeof v === 'number') return v;
+  let s = String(v == null ? '' : v).replace(/[\s$]/g, '');
+  if (!s) return 0;
+  if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(s)) s = s.replace(/,/g, '');
+  else if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(s)) s = s.replace(/\./g, '').replace(',', '.');
+  else s = s.replace(',', '.');
+  const n = parseFloat(s); return isFinite(n) ? n : 0;
+};
+const normFecha = (f) => { // arregla años mal tipeados (0026 -> 2026)
+  const m = String(f || '').match(/^(\d{1,4})-(\d{2})-(\d{2})/);
+  if (!m) return String(f || '');
+  let y = Number(m[1]); if (y < 100) y += 2000;
+  return y + '-' + m[2] + '-' + m[3];
+};
+function fixData(d) {
+  d.Movimientos = (d.Movimientos || []).map((r) => Object.assign({}, r, { fecha: normFecha(r.fecha), monto: toNum(r.monto), tipo: String(r.tipo || '').toUpperCase() }));
+  return d;
+}
+
 /* ===== Datos por defecto (modo prueba) ===== */
 const DEF_CFG = {
   categorias: ['Vivienda', 'Supermercado', 'Transporte', 'Servicios', 'Salud', 'Educación', 'Ocio', 'Comida', 'Suscripciones', 'Ahorro', 'Otros'],
@@ -117,13 +142,14 @@ function load() {
       s.outbox = s.outbox || [];
       for (const k of Object.keys(SHEETS)) s.data[k] = s.data[k] || [];
       s.data.config = s.data.config && s.data.config.categorias && s.data.config.categorias.length ? s.data.config : DEF_CFG;
+      fixData(s.data);
       return s;
     }
   } catch (e) { /* ignorar */ }
   return fresh();
 }
 let S = load();
-const ui = { tab: 'inicio', mes: today().slice(0, 7), status: S.cfg.url ? 'offline' : 'demo', pendingCuota: null };
+const ui = { tab: 'inicio', periodo: 'mes', mes: today().slice(0, 7), status: S.cfg.url ? 'offline' : 'demo', pendingCuota: null };
 function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { /* sin espacio */ } }
 
 /* ===== Operaciones (offline-first) ===== */
@@ -160,7 +186,7 @@ async function sync(manual) {
     while (S.outbox.length) { await post({ action: 'op', op: S.outbox[0] }); S.outbox.shift(); save(); }
     const j = await post({ action: 'all' });
     if (!S.outbox.length) {
-      S.data = Object.assign({ Movimientos: [], Presupuesto: [], Cuotas: [], Metas: [] }, j.data);
+      S.data = fixData(Object.assign({ Movimientos: [], Presupuesto: [], Cuotas: [], Metas: [] }, j.data));
       if (!S.data.config || !S.data.config.categorias.length) S.data.config = DEF_CFG;
       S.last = Date.now(); save();
     }
@@ -176,10 +202,10 @@ async function sync(manual) {
 const movs = () => S.data.Movimientos;
 const movsMes = (m) => movs().filter((r) => String(r.fecha).slice(0, 7) === m);
 const sumT = (a, t) => a.filter((r) => r.tipo === t).reduce((s, r) => s + Number(r.monto || 0), 0);
-function gastoPorCat(m) { const o = {}; movsMes(m).filter((r) => r.tipo === 'GASTO').forEach((r) => { o[r.categoria] = (o[r.categoria] || 0) + Number(r.monto || 0); }); return o; }
-function saldoPorCuenta() {
-  const o = {}; S.data.config.cuentas.forEach((c) => { o[c] = 0; });
-  movs().forEach((r) => { o[r.cuenta] = (o[r.cuenta] || 0) + (r.tipo === 'INGRESO' ? 1 : -1) * Number(r.monto || 0); });
+function gastoPorCat(arr) { const o = {}; arr.filter((r) => r.tipo === 'GASTO').forEach((r) => { o[r.categoria] = (o[r.categoria] || 0) + Number(r.monto || 0); }); return o; }
+function porCuenta(arr) {
+  const o = {}; cuentas().forEach((c) => { o[c] = { ing: 0, gas: 0 }; });
+  arr.forEach((r) => { const k = r.cuenta || '(sin cuenta)'; o[k] = o[k] || { ing: 0, gas: 0 }; if (r.tipo === 'INGRESO') o[k].ing += Number(r.monto || 0); else o[k].gas += Number(r.monto || 0); });
   return o;
 }
 function proxVenc(dia) {
@@ -231,24 +257,39 @@ function renderStatus() { const e = $('#stat'); if (e) e.innerHTML = `<span clas
 
 function mesNav() { return `<div class="mes"><button class="ibtn" data-a="mes" data-d="-1">‹</button><b>${mesLabel(ui.mes)}</b><button class="ibtn" data-a="mes" data-d="1">›</button></div>`; }
 
+const num = (n) => new Intl.NumberFormat('es-AR', { maximumFractionDigits: 0 }).format(Math.round(Number(n) || 0));
+function tablaCats(arr) {
+  const gc = gastoPorCat(arr), tot = Object.values(gc).reduce((s, v) => s + v, 0);
+  const keys = Object.keys(gc).sort((a, b) => gc[b] - gc[a]);
+  if (!keys.length) return '<p class="muted">Sin gastos en este período.</p>';
+  return keys.map((k) => `<div class="row" style="cursor:default"><div class="m">${esc(k)}</div><span class="muted">${Math.round(gc[k] / tot * 100)}%</span><b style="min-width:96px;text-align:right">${money(gc[k])}</b></div>`).join('') + `<div class="row" style="cursor:default"><div class="m"><b>Total gastos</b></div><b>${money(tot)}</b></div>`;
+}
+function tablaCuentas(arr) {
+  const pc = porCuenta(arr); let ti = 0, tg = 0;
+  const rows = Object.keys(pc).map((k) => { const i = pc[k].ing, g = pc[k].gas; ti += i; tg += g; return `<div class="tbl"><span>${esc(k)}</span><span class="pos">${num(i)}</span><span class="neg">${num(g)}</span><b class="${i - g >= 0 ? 'pos' : 'neg'}">${num(i - g)}</b></div>`; }).join('');
+  return `<div class="tbl th"><span>Cuenta ($)</span><span>Ingresos</span><span>Gastos</span><span>Saldo</span></div>${rows}<div class="tbl tt"><span>Total</span><span class="pos">${num(ti)}</span><span class="neg">${num(tg)}</span><b class="${ti - tg >= 0 ? 'pos' : 'neg'}">${num(ti - tg)}</b></div>`;
+}
+
 function vInicio() {
-  const m = movsMes(ui.mes), ing = sumT(m, 'INGRESO'), gas = sumT(m, 'GASTO'), saldo = ing - gas;
-  const gc = gastoPorCat(ui.mes);
+  const per = ui.periodo, arr = per === 'mes' ? movsMes(ui.mes) : movs();
+  const ing = sumT(arr, 'INGRESO'), gas = sumT(arr, 'GASTO'), saldo = ing - gas;
+  const gc = gastoPorCat(arr);
   let items = Object.keys(gc).map((k) => ({ l: k, v: gc[k] })).sort((a, b) => b.v - a.v);
   if (items.length > 7) { const rest = items.slice(6).reduce((s, i) => s + i.v, 0); items = items.slice(0, 6).concat([{ l: 'Otras categorías', v: rest }]); }
   const serie = []; for (let i = 5; i >= 0; i--) { const mm = shiftMes(ui.mes, -i), a = movsMes(mm); serie.push({ m: mm, ing: sumT(a, 'INGRESO'), gas: sumT(a, 'GASTO') }); }
-  const lim = limites(); let alerts = '';
-  Object.keys(gc).forEach((k) => { if (lim[k] > 0 && gc[k] > lim[k]) alerts += `<div class="alert">⚠️ <b>${esc(k)}</b>: gastaste ${money(gc[k])} y el presupuesto es ${money(lim[k])}.</div>`; });
+  const gcMes = gastoPorCat(movsMes(ui.mes)), lim = limites(); let alerts = '';
+  Object.keys(gcMes).forEach((k) => { if (lim[k] > 0 && gcMes[k] > lim[k]) alerts += `<div class="alert">⚠️ <b>${esc(k)}</b>: gastaste ${money(gcMes[k])} y el presupuesto es ${money(lim[k])}.</div>`; });
   S.data.Cuotas.forEach((c) => { if (Number(c.pagas) < Number(c.total)) { const v = proxVenc(Number(c.dia) || 1); if (v.dias <= 7) alerts += `<div class="alert">📅 <b>${esc(c.descripcion)}</b> vence ${v.dias === 0 ? 'hoy' : v.dias === 1 ? 'mañana' : 'en ' + v.dias + ' días'} (${money(c.monto)}).</div>`; } });
-  const sc = saldoPorCuenta();
-  return mesNav() + alerts + `<div class="kpis">
+  const sub = per === 'mes' ? mesLabel(ui.mes) : 'todo el período';
+  return `<div class="seg" style="margin-bottom:8px"><button data-a="periodo" data-v="mes" class="${per === 'mes' ? 'on' : ''}">Por mes</button><button data-a="periodo" data-v="todo" class="${per === 'todo' ? 'on' : ''}">Acumulado</button></div>` + (per === 'mes' ? mesNav() : '') + alerts + `<div class="kpis">
     <div class="kpi"><small>Ingresos</small><b class="pos">${money(ing)}</b></div>
     <div class="kpi"><small>Gastos</small><b class="neg">${money(gas)}</b></div>
-    <div class="kpi"><small>Saldo del mes</small><b class="${saldo >= 0 ? 'pos' : 'neg'}">${money(saldo)}</b></div>
+    <div class="kpi"><small>Saldo</small><b class="${saldo >= 0 ? 'pos' : 'neg'}">${money(saldo)}</b></div>
     <div class="kpi"><small>Tasa de ahorro</small><b>${ing > 0 ? pct(saldo / ing) : '—'}</b></div></div>
-    <div class="card"><h2>Gastos por categoría</h2>${donut(items)}</div>
-    <div class="card"><h2>Últimos 6 meses</h2>${bars(serie)}</div>
-    <div class="card"><h2>Saldo por cuenta (acumulado)</h2>${Object.keys(sc).map((k) => `<div class="row" style="cursor:default"><div class="m">${esc(k)}</div><b class="${sc[k] >= 0 ? 'pos' : 'neg'}">${money(sc[k])}</b></div>`).join('')}</div>`;
+    <div class="card"><h2>Por cuenta · ${esc(sub)}</h2>${tablaCuentas(arr)}</div>
+    <div class="card"><h2>Gastos por categoría · ${esc(sub)}</h2>${donut(items)}</div>
+    <div class="card"><h2>Detalle por categoría</h2>${tablaCats(arr)}</div>
+    <div class="card"><h2>Últimos 6 meses</h2>${bars(serie)}</div>`;
 }
 
 function vMovs() {
@@ -264,7 +305,7 @@ function vMovs() {
 }
 
 function vPres() {
-  const gc = gastoPorCat(ui.mes), lim = limites();
+  const gc = gastoPorCat(movsMes(ui.mes)), lim = limites();
   let totG = 0, totL = 0;
   const cats = categorias();
   const rows = cats.map((k) => {
@@ -362,6 +403,7 @@ const find = (sheet, id) => S.data[sheet].find((r) => String(r.id) === String(id
 const A = {
   tab(t) { ui.tab = t.dataset.t; render(); },
   mes(t) { ui.mes = shiftMes(ui.mes, Number(t.dataset.d)); render(); },
+  periodo(t) { ui.periodo = t.dataset.v; render(); },
   sync() { sync(true); },
   ajustes() { ajustes(); },
   cerrar() { closeModal(); },
